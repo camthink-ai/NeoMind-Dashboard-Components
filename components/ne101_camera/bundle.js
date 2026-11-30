@@ -65,6 +65,102 @@ var NE101CameraPanel = (function () {
     return null;
   }
 
+  // The platform stores array / object metrics (detections, texts,
+  // count_by_class) as JSON strings — bring them back to their native shape
+  function parseJsonValue(v) {
+    if (typeof v !== 'string') return v;
+    try { return JSON.parse(v); } catch (e) { return null; }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Device profiles — where each camera family keeps its facts in the values
+  // map. A profile's own keys come first; the generic keys below are the
+  // panel's original (NE101-style) contract and remain the fallback.
+  // ---------------------------------------------------------------------------
+  var GENERIC_IMAGE_KEYS = ['values.imageUrl', 'values.image', 'values.photo', 'imageUrl', 'image', 'photo', 'values.picture', 'picture'];
+  var GENERIC_TS_KEYS = ['ts', 'values.ts', 'timestamp', 'values.timestamp'];
+  var GENERIC_BATTERY_KEYS = ['values.battery', 'battery'];
+  var GENERIC_NAME_KEYS = ['values.devName', 'devName'];
+
+  // NE301 / NE302 report { metadata, device_info, ai_result, image_data, encoding }.
+  // The platform stores the image and leaves an /api/images/... path in image_data.
+  var NE301_KEYS = {
+    imageKeys: ['image_data'],
+    tsKeys: ['metadata.timestamp'],
+    batteryKeys: ['device_info.battery_percent'],
+    nameKeys: ['device_info.device_name'],
+    nativeAi: true,
+    infoMetrics: neSeriesMetrics
+  };
+
+  function makeProfile(label, fallbackName, own) {
+    own = own || {};
+    return {
+      label: label,
+      fallbackName: fallbackName,
+      nativeAi: !!own.nativeAi,
+      infoMetrics: own.infoMetrics || null,
+      imageKeys: (own.imageKeys || []).concat(GENERIC_IMAGE_KEYS),
+      tsKeys: (own.tsKeys || []).concat(GENERIC_TS_KEYS),
+      batteryKeys: (own.batteryKeys || []).concat(GENERIC_BATTERY_KEYS),
+      nameKeys: (own.nameKeys || []).concat(GENERIC_NAME_KEYS)
+    };
+  }
+
+  var GENERIC_PROFILE = makeProfile('Camera', 'Camera', null);
+  var DEVICE_PROFILES = {
+    ne101_camera: makeProfile('NE101', 'NE101 Camera', null),
+    ne301_camera: makeProfile('NE301', 'NE301 Camera', NE301_KEYS),
+    ne302_camera: makeProfile('NE302', 'NE302 Camera', NE301_KEYS)
+  };
+
+  /** Profile for a device type; types without one get the generic keys only. */
+  function getProfile(deviceType) {
+    return DEVICE_PROFILES[deviceType] || GENERIC_PROFILE;
+  }
+
+  /** NE301 / NE302 on-board detections (ai_result.ai_result.detections):
+   *  { class_name, confidence, x, y, width, height } in 0-1 image coordinates,
+   *  reshaped for the overlay as { bbox: [x1, y1, x2, y2], label, confidence }. */
+  function nativeDetections(vals) {
+    var raw = parseJsonValue(getFirst(vals, ['ai_result.ai_result.detections']));
+    if (!Array.isArray(raw)) return [];
+    var out = [];
+    for (var i = 0; i < raw.length; i++) {
+      var d = raw[i];
+      if (!d || typeof d !== 'object') continue;
+      var x = Number(d.x), y = Number(d.y), w = Number(d.width), h = Number(d.height);
+      if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h)) continue;
+      out.push({ bbox: [x, y, x + w, y + h], label: d.class_name || d.label || '', confidence: typeof d.confidence === 'number' ? d.confidence : null });
+    }
+    return out;
+  }
+
+  /** Metric badges for the NE301 / NE302 overlay: capture facts only — their
+   *  template lists ~28 metrics, mostly nested device configuration, and the AI
+   *  facts are shown by the on-device summary row. */
+  function neSeriesMetrics(vals) {
+    var list = [];
+    var w = getFirst(vals, ['metadata.width']);
+    var h = getFirst(vals, ['metadata.height']);
+    if (w != null && h != null) list.push({ name: 'metadata.width', display_name: 'Res', data_type: 'String', value: w + 'x' + h });
+    var size = getFirst(vals, ['metadata.size']);
+    if (size != null) list.push({ name: 'metadata.size', display_name: 'Size', data_type: 'Integer', unit: 'KB', value: Number(size) / 1024 });
+    if (getFirst(vals, ['metadata.trigger_type']) != null) {
+      list.push({ name: 'metadata.trigger_type', display_name: 'Trig', data_type: 'String', unit: '' });
+    }
+    return list;
+  }
+
+  /** Timestamp in ms. NE101 reports ms, NE301 / NE302 whole seconds. */
+  function tsToMs(v) {
+    if (v == null || v === '') return null;
+    var n = Number(v);
+    if (!isFinite(n)) return null;
+    // 1e11 ms is 1973 — anything below is a seconds value
+    return n < 1e11 ? n * 1000 : n;
+  }
+
   // Per-class color via golden-angle HSV rotation — maximally distinct hues for any class count.
   // Same label always yields the same color; 100+ classes still get good separation.
   function classColor(label) {
@@ -276,19 +372,21 @@ var NE101CameraPanel = (function () {
     var classFilter = pipe.classFilter;
 
     var L = [];
-    L.push('// NE101 Camera Transform');
+    L.push('// ' + (pipe.deviceType || 'ne101_camera') + ' Transform');
     L.push('// Extension: ' + extensionId + ' | Mode: ' + mode.label);
     L.push('// Generated by component config — safe to customize');
     L.push('');
 
-    // Input
-    L.push('var imageData = __imageData || (input_raw && input_raw.values && input_raw.values.image) || (input_raw && input_raw.image) || \'\';');
+    // Input — __imageData is injected by the platform; the raw fields are only the
+    // "is there an image at all" fallback (NE101 values.image, NE301/NE302 image_data)
+    L.push('var imageData = __imageData || (input_raw && input_raw.values && input_raw.values.image) || (input_raw && input_raw.image) || (input_raw && input_raw.image_data) || \'\';');
     L.push('if (!imageData) return {};');
     L.push('');
 
-    // Image dimensions for coordinate normalization
-    L.push('var W = (imageMeta && imageMeta.width) || 1;');
-    L.push('var H = (imageMeta && imageMeta.height) || 1;');
+    // Image dimensions for coordinate normalization — imageMeta is parsed from the
+    // image by the platform; NE301 / NE302 also report them (flat metric keys)
+    L.push('var W = (imageMeta && imageMeta.width) || (input_raw && input_raw[\'metadata.width\']) || 1;');
+    L.push('var H = (imageMeta && imageMeta.height) || (input_raw && input_raw[\'metadata.height\']) || 1;');
 
     L.push('');
 
@@ -458,7 +556,10 @@ var NE101CameraPanel = (function () {
     }
 
     L.push('out[\'' + pfx + 'inference_time_ms\'] = r.inference_time_ms || r.processing_time_ms || null;');
-    L.push('out[\'' + pfx + 'source_ts\'] = input_raw && (input_raw.ts || input_raw.timestamp) || null;');
+    // NE301 / NE302 timestamp the capture themselves (metadata.timestamp). The
+    // platform's input_raw.timestamp is ingest time, which no longer lines up with
+    // the image's own timestamp once the camera clock drifts.
+    L.push('out[\'' + pfx + 'source_ts\'] = (input_raw && input_raw[\'metadata.timestamp\']) || (input_raw && input_raw.ts) || (input_raw && input_raw.timestamp) || null;');
 
     L.push('');
     L.push('return out;');
@@ -475,7 +576,7 @@ var NE101CameraPanel = (function () {
     return {
       js_code: jsCode,
       output_prefix: 'virtual',
-      rule: { device_id: pipe.deviceId || '', device_type: 'ne101_camera' }
+      rule: { device_id: pipe.deviceId || '', device_type: pipe.deviceType || 'ne101_camera' }
     };
   }
 
@@ -487,7 +588,7 @@ var NE101CameraPanel = (function () {
         jsx('div', { key: 'icon', className: 'w-10 h-10 rounded-lg flex items-center justify-center mb-3', style: { background: 'rgba(161,161,170,0.15)' }, children:
           jsx('span', { style: Object.assign({}, mutedFg, { fontSize: '14px', fontWeight: '700' }), children: 'CAM' })
         }),
-        jsx('p', { key: 'title', style: Object.assign({}, mutedFg, { fontSize: '14px', fontWeight: '500' }), children: 'NE101 Camera' }),
+        jsx('p', { key: 'title', style: Object.assign({}, mutedFg, { fontSize: '14px', fontWeight: '500' }), children: 'NE Camera' }),
         jsx('p', { key: 'hint', style: Object.assign({}, mutedFgSub, { fontSize: '10px', marginTop: '4px' }), children: 'Bind a device in config panel' })
       ]
     });
@@ -505,6 +606,8 @@ var NE101CameraPanel = (function () {
     var device = deviceCtx && deviceCtx.device;
     var deviceType = deviceCtx && deviceCtx.deviceType;
     var sendCmd = props.sendDeviceCommand;
+    // Camera family — which telemetry keys hold the image, timestamp, battery…
+    var profile = getProfile(device ? device.deviceType : '');
 
     var cmdState = React.useState({});
     var cmdLoading = cmdState[0];
@@ -574,7 +677,7 @@ var NE101CameraPanel = (function () {
 
     // Track latest device.currentValues (updated by WS via ComponentRenderer)
     var wsValues = device ? (device.currentValues || {}) : {};
-    var wsTs = getFirst(wsValues, ['ts', 'values.ts', 'timestamp', 'values.timestamp']);
+    var wsTs = getFirst(wsValues, profile.tsKeys);
 
     // Initial fetch on mount: get image + virtual metrics before any WS event arrives.
     // This ensures the component shows data immediately when navigating back to the dashboard.
@@ -670,12 +773,12 @@ var NE101CameraPanel = (function () {
     var _vals = Object.assign({}, imageData || {}, wsValues, _virtualOnly);
 
     // Early-extract imageSrc — device may send URL or base64
-    var rawImageSrc = getFirst(_vals, ['values.imageUrl', 'values.image', 'values.photo', 'imageUrl', 'image', 'photo', 'values.picture', 'picture']);
+    var rawImageSrc = getFirst(_vals, profile.imageKeys);
     // Guard: only strings can be image sources — numbers/objects from metrics crash .indexOf()/.match()
     if (typeof rawImageSrc !== 'string') rawImageSrc = null;
     var isBase64Image = rawImageSrc && (rawImageSrc.indexOf('data:image') === 0 || (!rawImageSrc.match(/^https?:\/\//) && rawImageSrc.indexOf('/api/') !== 0));
     // For URL images: append ts-based cache buster; for base64: use as-is (ts change triggers re-render via new imageSrc ref)
-    var imgTs = getFirst(_vals, ['ts', 'values.ts', 'timestamp', 'values.timestamp']);
+    var imgTs = getFirst(_vals, profile.tsKeys);
     var imageSrc;
     if (!rawImageSrc) {
       imageSrc = '';
@@ -695,7 +798,10 @@ var NE101CameraPanel = (function () {
     // Only create/update/delete when rendering on the live dashboard.
     var _isPreview = typeof props.onConfigChange !== 'function';
     var _storedTid = config._transformId || '';
-    var _configHash = processingExtId + ':' + processingTemplate + ':' +
+    // The Transform is scoped to one device, so the device belongs in the hash:
+    // re-binding the card re-points the Transform (Tier 2) instead of keeping the
+    // previous device's (Tier 1).
+    var _configHash = (device ? device.id : '') + ':' + processingExtId + ':' + processingTemplate + ':' +
       (processingCategories || '') + ':' + (processingPhrase || '') + ':' + (processingClassFilter || '') + ':' +
       (processingRoiEnabled ? '1' : '0') + ':' + (processingRoiAction || '') + ':' + processingRoiOverlap + ':' +
       processingRoiX + ':' + processingRoiY + ':' + processingRoiW + ':' + processingRoiH + ':' +
@@ -751,18 +857,19 @@ var NE101CameraPanel = (function () {
       if (missing) { setExtStatus('active'); return; }
 
       var pipe = {
-        id: 'main', deviceId: device.id, extId: processingExtId, template: processingTemplate,
+        id: 'main', deviceId: device.id, deviceType: device.deviceType, extId: processingExtId, template: processingTemplate,
         categories: processingCategories, phrase: processingPhrase, classFilter: processingClassFilter,
         roiEnabled: processingRoiEnabled, roiAction: processingRoiAction, overlapThreshold: processingRoiOverlap,
         roiX: processingRoiX, roiY: processingRoiY, roiW: processingRoiW, roiH: processingRoiH,
         rois: processingRois
       };
       var tplCfg = fillTemplate(pipe);
-      var transformName = 'ne101-' + device.id + '-' + processingExtId.replace(/-/g, '_') + '-' + processingTemplate;
+      var camTag = String(device.deviceType || 'ne101_camera').replace('_camera', '');
+      var transformName = camTag + '-' + device.id + '-' + processingExtId.replace(/-/g, '_') + '-' + processingTemplate;
       var payload = Object.assign({}, tplCfg, {
         name: transformName,
         scope: device.id,
-        description: 'ne101:' + device.id + ':' + processingExtId + ':' + processingTemplate
+        description: camTag + ':' + device.id + ':' + processingExtId + ':' + processingTemplate
       });
       var cancelled = false;
 
@@ -885,22 +992,32 @@ var NE101CameraPanel = (function () {
 
     var vals = _vals;
     var online = device.status === 'online';
-    var batteryVal = getFirst(vals, ['values.battery', 'battery']);
-    var devName = device.name || getFirst(vals, ['values.devName', 'devName']) || 'NE101 Camera';
+    var batteryVal = getFirst(vals, profile.batteryKeys);
+    // NE301 / NE302 report how they are powered — on mains the battery figure is not a level
+    var onMains = /^(external|mains|adapter|usb|wired)/i.test(String(getFirst(vals, ['device_info.power_supply_type', 'power_supply_type']) || ''));
+    var devName = device.name || getFirst(vals, profile.nameKeys) || profile.fallbackName;
 
     var metrics = (deviceType && deviceType.metrics) || [];
     var displayMetrics = [];
-    for (var i = 0; i < metrics.length; i++) {
-      var m = metrics[i];
-      var n = (m.name || '').toLowerCase();
-      if (n === 'ts' || n === 'timestamp' || n === 'time') continue;
-      if (n === 'values.battery' || n === 'battery') continue;
-      if (n.indexOf('image') >= 0 || n.indexOf('photo') >= 0 || n.indexOf('picture') >= 0) continue;
-      if (n === 'values.devname' || n === 'devname') continue;
-      displayMetrics.push(m);
+    if (profile.infoMetrics) {
+      displayMetrics = profile.infoMetrics(vals);
+    } else {
+      for (var i = 0; i < metrics.length; i++) {
+        var m = metrics[i];
+        var n = (m.name || '').toLowerCase();
+        if (n === 'ts' || n === 'timestamp' || n === 'time') continue;
+        if (n === 'values.battery' || n === 'battery') continue;
+        if (n.indexOf('image') >= 0 || n.indexOf('photo') >= 0 || n.indexOf('picture') >= 0) continue;
+        if (n === 'values.devname' || n === 'devname') continue;
+        displayMetrics.push(m);
+      }
     }
 
-    var commands = (deviceType && deviceType.commands) || [];
+    // One-tap buttons carry no arguments, so only zero-parameter commands are
+    // offered (NE301 / NE302 `sleep` takes a duration and is left to the device page).
+    var commands = ((deviceType && deviceType.commands) || []).filter(function (cmd) {
+      return !(cmd.parameters && cmd.parameters.length > 0);
+    });
     var bm = batteryMeta(batteryVal);
     var batteryPct = batteryVal != null ? Math.max(0, Math.min(100, batteryVal)) : 0;
     var hasImage = !!imageSrc;
@@ -910,9 +1027,7 @@ var NE101CameraPanel = (function () {
     var detections = [];
     if (processingEnabled && processingExtId) {
       var pfx = 'virtual.' + processingExtId.replace(/-/g, '_') + '.';
-      var vDet = getFirst(vals, [pfx + 'detections', 'values.' + pfx + 'detections']);
-      // Backend may store detections as a JSON string — parse it
-      if (typeof vDet === 'string') { try { vDet = JSON.parse(vDet); } catch(e) { vDet = null; } }
+      var vDet = parseJsonValue(getFirst(vals, [pfx + 'detections', 'values.' + pfx + 'detections']));
       var vSourceTs = getFirst(vals, [pfx + 'source_ts', 'values.' + pfx + 'source_ts']);
       // Match: detections' source_ts must align with the current image timestamp.
       // Strict equality misses the common case where OCR (1-3s) is slower than
@@ -922,8 +1037,9 @@ var NE101CameraPanel = (function () {
       var imgTsVal = imgTs;
       var tsMatch = !vSourceTs || !imgTsVal;
       if (!tsMatch) {
-        var srcNum = Number(vSourceTs), imgNum = Number(imgTsVal);
-        if (!isNaN(srcNum) && !isNaN(imgNum)) {
+        // Both sides in ms: NE101 reports ms, NE301 / NE302 whole seconds
+        var srcNum = tsToMs(vSourceTs), imgNum = tsToMs(imgTsVal);
+        if (srcNum != null && imgNum != null) {
           tsMatch = Math.abs(srcNum - imgNum) <= 15000;
         } else {
           tsMatch = String(vSourceTs) === String(imgTsVal);
@@ -945,6 +1061,13 @@ var NE101CameraPanel = (function () {
     } else {
       lastDetsRef.current = [];
     }
+
+    // On-board detections (NE301 / NE302 run their own model on the camera). They
+    // own the overlay and the summary row only while no extension pipeline is enabled.
+    var pipelineOn = !!(processingEnabled && processingExtId);
+    var onDeviceDets = (profile.nativeAi && !pipelineOn) ? nativeDetections(vals) : [];
+    var onDeviceCount = (profile.nativeAi && !pipelineOn) ? getFirst(vals, ['ai_result.ai_result.detection_count']) : null;
+    var overlayDets = pipelineOn ? detections : onDeviceDets;
 
     // Object-cover transform: map normalized image coords (0-1) to container coords (0-1)
     // object-cover scales image to cover container, cropping excess.
@@ -995,18 +1118,27 @@ var NE101CameraPanel = (function () {
         ]
       })
     );
+    // Battery badge (NE301 / NE302 on mains show that instead of a battery level)
+    var batteryBadge = jsxs('div', {
+      key: 'bat',
+      className: 'flex items-center gap-1 px-1.5 py-0.5 rounded-md',
+      style: Object.assign({}, bgBadgeStyle, textShadow),
+      children: [
+        jsx('div', { key: 'bar', className: 'w-6 h-2.5 rounded-sm overflow-hidden', style: { background: 'rgba(128,128,128,0.3)' }, children:
+          jsx('div', { style: { height: '100%', borderRadius: '2px', background: bm.bar, width: batteryPct + '%' } })
+        }),
+        jsx('span', { key: 'pct', style: Object.assign({}, white, { fontSize: '9px', fontFamily: 'monospace', fontWeight: '600' }), children: (batteryVal != null ? batteryVal : '--') + '%' })
+      ]
+    });
     topRightBadges.push(
-      jsxs('div', {
-        key: 'bat',
-        className: 'flex items-center gap-1 px-1.5 py-0.5 rounded-md',
-        style: Object.assign({}, bgBadgeStyle, textShadow),
-        children: [
-          jsx('div', { key: 'bar', className: 'w-6 h-2.5 rounded-sm overflow-hidden', style: { background: 'rgba(128,128,128,0.3)' }, children:
-            jsx('div', { style: { height: '100%', borderRadius: '2px', background: bm.bar, width: batteryPct + '%' } })
-          }),
-          jsx('span', { key: 'pct', style: Object.assign({}, white, { fontSize: '9px', fontFamily: 'monospace', fontWeight: '600' }), children: (batteryVal != null ? batteryVal : '--') + '%' })
-        ]
-      })
+      onMains
+        ? jsx('div', {
+            key: 'bat',
+            className: 'px-1.5 py-0.5 rounded-md',
+            style: Object.assign({}, bgBadgeStyle, textShadow),
+            children: jsx('span', { style: Object.assign({}, white, { fontSize: '9px', fontFamily: 'monospace', fontWeight: '600' }), children: 'AC' })
+          })
+        : batteryBadge
     );
 
     // Pipeline status badge (non-blocking, degrades gracefully)
@@ -1047,7 +1179,7 @@ var NE101CameraPanel = (function () {
     bottomChildren.push(
       jsxs('div', { key: 'info', className: 'flex items-center justify-between', children: [
         jsxs('div', { className: 'flex items-center gap-1.5 min-w-0', children: [
-          jsx('span', { style: Object.assign({}, white, bgChipStyle, { fontSize: '9px', fontWeight: '500', padding: '2px 4px', borderRadius: '4px' }), children: 'NE101' }),
+          jsx('span', { style: Object.assign({}, white, bgChipStyle, { fontSize: '9px', fontWeight: '500', padding: '2px 4px', borderRadius: '4px' }), children: profile.label }),
           jsx('span', { className: 'truncate', style: Object.assign({}, white, textShadow, { fontSize: '10px', fontWeight: '600' }), children: devName })
         ]}),
         jsx('span', { className: 'flex-shrink-0', style: Object.assign({}, white60, textShadow, { fontSize: '9px' }), children: timeAgo(device.lastSeen) })
@@ -1056,7 +1188,8 @@ var NE101CameraPanel = (function () {
 
     if (displayMetrics.length > 0) {
       var metricBadges = displayMetrics.slice(0, 4).map(function (m) {
-        var v = getVal(vals, m.name);
+        // Curated entries (NE301 / NE302) may carry a pre-formatted value
+        var v = m.value !== undefined ? m.value : getVal(vals, m.name);
         var displayVal = formatValue(v, m);
         var u = unitStr(m).trim();
         return jsxs('span', {
@@ -1135,14 +1268,15 @@ var NE101CameraPanel = (function () {
       var pfx = 'virtual.' + processingExtId.replace(/-/g, '_') + '.';
       var vTotalCount = getFirst(vals, [pfx + 'total_count', 'values.' + pfx + 'total_count']);
       var vRoiCount = getFirst(vals, [pfx + 'roi_count', 'values.' + pfx + 'roi_count']);
-      var vCountByClass = getFirst(vals, [pfx + 'count_by_class', 'values.' + pfx + 'count_by_class']);
-      var vTexts = getFirst(vals, [pfx + 'texts', 'values.' + pfx + 'texts']);
+      var vCountByClass = parseJsonValue(getFirst(vals, [pfx + 'count_by_class', 'values.' + pfx + 'count_by_class']));
+      var vTexts = parseJsonValue(getFirst(vals, [pfx + 'texts', 'values.' + pfx + 'texts']));
       var maxInfTime = getFirst(vals, [pfx + 'inference_time_ms', 'values.' + pfx + 'inference_time_ms']);
 
 
 
       var displayCount = vTotalCount != null ? vTotalCount : detections.length;
-      var detLabels = detections.slice(0, 4).map(function (d) { return d.label || '?'; });
+      // Unlabelled boxes (OCR regions the recognizer could not read) would only add "?" noise
+      var detLabels = detections.map(function (d) { return d.label; }).filter(Boolean).slice(0, 4);
 
       var detSummaryChildren = [];
       detSummaryChildren.push(
@@ -1215,6 +1349,49 @@ var NE101CameraPanel = (function () {
       );
     }
 
+    // On-device summary (NE301 / NE302 built-in model) — same shape as the extension
+    // summary, tagged so the two results are never confused
+    if (onDeviceCount != null) {
+      var onDeviceChildren = [];
+      onDeviceChildren.push(
+        jsx('span', {
+          key: 'count',
+          style: Object.assign({}, white, bgMetricStyle, textShadow, { fontSize: '9px', fontWeight: '600', padding: '2px 6px', borderRadius: '4px' }),
+          children: onDeviceCount + ' detected'
+        })
+      );
+      var onDeviceByClass = {};
+      for (var oi = 0; oi < onDeviceDets.length; oi++) {
+        var oLabel = onDeviceDets[oi].label || '?';
+        onDeviceByClass[oLabel] = (onDeviceByClass[oLabel] || 0) + 1;
+      }
+      var oKeys = Object.keys(onDeviceByClass);
+      for (var ok = 0; ok < Math.min(oKeys.length, 4); ok++) {
+        onDeviceChildren.push(
+          jsxs('span', {
+            key: 'cls-' + oKeys[ok],
+            style: Object.assign({}, white80, bgMetricStyle, textShadow, { fontSize: '8px', padding: '1px 4px', borderRadius: '3px' }),
+            children: [oKeys[ok] + ' ', jsx('span', { key: 'n', style: { fontFamily: 'monospace', fontWeight: '600' }, children: onDeviceByClass[oKeys[ok]] })]
+          })
+        );
+      }
+      var onDeviceMs = getFirst(vals, ['ai_result.inference_time_ms']);
+      onDeviceChildren.push(
+        jsxs('span', {
+          key: 'src',
+          style: Object.assign({}, white60, textShadow, { fontSize: '8px', padding: '1px 4px', borderRadius: '3px', border: '1px solid rgba(255,255,255,0.25)' }),
+          children: ['on-device', onDeviceMs != null ? ' ' + Math.round(onDeviceMs) + 'ms' : '']
+        })
+      );
+      bottomChildren.push(
+        jsx('div', {
+          key: 'ondevice',
+          className: 'flex items-center gap-1.5 flex-wrap',
+          children: onDeviceChildren
+        })
+      );
+    }
+
     return jsxs('div', {
       className: 'relative h-full w-full overflow-hidden border border-border rounded-lg',
       style: { background: '#000' },
@@ -1277,15 +1454,16 @@ var NE101CameraPanel = (function () {
                       })
                     })
                   : null,
-                // Detection boxes overlay — SVG (polygon when available, rect fallback) adjusted for object-cover image scaling
-                (processingEnabled && detections.length > 0 && ovTf)
+                // Detection boxes overlay — SVG (polygon when available, rect fallback) adjusted for object-cover image scaling.
+                // Extension results while a pipeline is enabled, otherwise the camera's own (NE301 / NE302).
+                (overlayDets.length > 0 && ovTf)
                   ? jsx('svg', {
                       key: 'det-svg',
                       className: 'absolute inset-0 w-full h-full',
                       style: { pointerEvents: 'none' },
                       viewBox: '0 0 100 100',
                       preserveAspectRatio: 'none',
-                      children: detections.map(function (det, i) {
+                      children: overlayDets.map(function (det, i) {
                         var detLabel = det.label || '';
                         var detConf = typeof det.confidence === 'number' ? Math.round(det.confidence * 100) : '';
                         var clr = classColor(detLabel || ('det' + i));
@@ -1688,7 +1866,8 @@ var NE101CameraPanel = (function () {
       previewLoadingState[1](true);
       neomind.fetchDeviceValues(deviceId).then(function (v) {
         if (!v) { previewLoadingState[1](false); return; }
-        var img = getFirst(v, ['values.imageUrl', 'values.image', 'values.photo', 'imageUrl', 'image', 'photo', 'values.picture', 'picture']);
+        // NE301 / NE302 keep the image under image_data
+        var img = getFirst(v, GENERIC_IMAGE_KEYS.concat(NE301_KEYS.imageKeys));
         if (img && typeof img === 'string') {
           var src;
           if (img.indexOf('data:') === 0) { src = img; }

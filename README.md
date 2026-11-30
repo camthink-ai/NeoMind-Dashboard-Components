@@ -335,21 +335,36 @@ See [STYLE_GUIDE.md](./STYLE_GUIDE.md) for the full visual style guide covering:
 |----|----------|-------------|
 | `clock` | Display | Real-time clock widget with 12h/24h format |
 | `model_3d_viewer` | Visualization | Interactive 3D model viewer with marker pins for metrics, devices, annotations, and commands |
-| `ne101_camera` | Device | CamThink NE101 camera panel with capture display, battery, AI processing pipeline, and device commands |
+| `ne101_camera` | Device | CamThink NE101 / NE301 / NE302 camera panel with capture display, device status, on-device detections, AI processing pipeline, and device commands |
 
 ---
 
 ## NE101 Camera Panel — Processing Pipeline
 
-The NE101 component supports a built-in AI processing pipeline that runs inference on captured images via NeoMind extensions.
+The component (id `ne101_camera`, listed as **NE Camera Panel**) serves the CamThink NE101, NE301 and NE302 cameras and supports a built-in AI processing pipeline that runs inference on captured images via NeoMind extensions.
 
 ### How It Works
 
-1. **Backend Transform (Layer 1)**: When `processing.enabled` is true, the component creates a Transform automation via `window.neomind.createTransform()`. The backend TransformEngine resolves input mappings (e.g., fetches the image URL, converts to base64), calls the extension, extracts outputs, and writes virtual metrics.
+1. **Backend Transform**: When `processingEnabled` is true, the component creates a Transform automation via `window.neomind.createTransform()`, scoped to the bound device. On every frame the backend TransformEngine locates the image, converts it to base64 and injects it as `__imageData` into the generated script, which calls the extension through `extensions.invoke()` and returns the virtual metrics. The stored config hash includes the bound device, so re-binding the card re-points the Transform instead of leaving it on the previous camera.
 
-2. **Client-side Fallback (Layer 2)**: If the backend hasn't produced virtual metrics yet (e.g., first image), the component directly calls the extension via `window.neomind.callExtension()` and processes the response locally.
+2. **Virtual metrics**: Outputs are prefixed with `virtual.` followed by the extension id with `-` replaced by `_` (e.g. `virtual.paddle_ocr_v6.detections`), stored on the device and drawn by the card. The platform stores array / object metrics (`detections`, `texts`, `count_by_class`) as JSON strings — the card parses all three. `virtual.<ext>.source_ts` carries the frame's timestamp, so results are only drawn over the image they belong to (15s window, for slow pipelines).
 
-3. **Virtual Metrics**: Both layers produce metrics prefixed with `virtual.` that are stored on the device and displayed in the component overlay.
+### Supported cameras
+
+One card, three cameras — `device_type_filter` in the manifest lists all three, so the device picker offers whichever is registered:
+
+| Camera | Device type | Image field | Timestamp | Power badge |
+|--------|-------------|-------------|-----------|-------------|
+| NE101 | `ne101_camera` | `values.image` | `ts` (ms) | battery % |
+| NE301 | `ne301_camera` | `image_data` | `metadata.timestamp` (s) | battery % |
+| NE302 | `ne302_camera` | `image_data` | `metadata.timestamp` (s) | battery %, or **AC** when `power_supply_type` is external |
+
+NE301 / NE302 upload chunked reports (`metadata`, `device_info`, `ai_result`, `image_data`). NeoMind stores the image and leaves an `/api/images/...` path in `image_data`, which the card resolves against the current server origin; inline base64 still works. What else differs from NE101:
+
+- **On-device AI**: the cameras run their own model and report `ai_result.ai_result.detections` (normalized `x` / `y` / `width` / `height`). While **no extension pipeline is enabled**, the card draws these boxes and shows an `on-device` summary row. Enabling a pipeline hands the overlay to the extension's results — the two are never mixed.
+- **Capture facts** instead of the template's 28 metrics: resolution, file size and (NE302) the trigger type.
+- **Commands**: the card's one-tap buttons carry no arguments, so only zero-parameter commands are offered (`capture`). `sleep` takes a duration and stays on the device page.
+- **Timestamps**: the Transform writes the camera's own `metadata.timestamp` as `source_ts`, so results are matched to the image even when the camera clock is off. Both sides are compared in ms (NE301 / NE302 report whole seconds).
 
 ### Processing Templates
 
@@ -447,7 +462,7 @@ NE101 includes an automated test suite (`test_bundle.js`) that validates core bu
 node components/ne101_camera/test_bundle.js
 ```
 
-**Test coverage** (70 tests):
+**Test coverage** (110 tests):
 
 | Suite | Tests | What it covers |
 |-------|-------|----------------|
@@ -460,8 +475,13 @@ node components/ne101_camera/test_bundle.js
 | Device null guard | 3 | Component doesn't crash when device is unbound |
 | Transform lifecycle | 8 | Tier 1/2/3 update strategy, StrictMode protection |
 | Object-cover math | 6 | Detection box coordinate mapping for object-cover images |
+| Device profiles | 6 | NE301 / NE302 key lookup, NE101 keys unchanged, flat and nested values |
+| `nativeDetections` | 5 | Camera-reported detections → overlay boxes |
+| `neSeriesMetrics` / `tsToMs` | 5 | NE301 / NE302 badges, seconds → ms |
+| NE301 / NE302 Transform code | 8 | Camera timestamp as `source_ts`, `metadata` dimension fallback, PP-OCR on a camera frame |
+| Render + lifecycle (stub React) | 16 | The real component for NE101 / NE301 / NE302: image source, badges, on-device overlay, OCR results (including metrics stored as JSON strings), Transform creation and re-binding |
 
-The tests extract pure functions from `bundle.js` via regex and `new Function()`, testing the actual production code rather than copies. Run in CI or before releases to catch regressions.
+The tests extract pure functions from `bundle.js` via regex and `new Function()`, testing the actual production code rather than copies. The render suite goes further and runs the real `NE101CameraPanel` against a stub React (hooks return their initial value, `jsx`/`jsxs` build a plain tree, effects are executed against a fake `window.neomind`). Run in CI or before releases to catch regressions.
 
 ## NeoMind Runtime API (`window.neomind`)
 
@@ -561,12 +581,12 @@ React.useEffect(function () {
 
 ### 3. Backend Virtual Metrics Returned as JSON Strings
 
-**Problem**: The backend TransformEngine writes virtual metrics (e.g. `virtual.detections`) as JSON strings (`"[{...}]"`), not JS objects. The frontend's `Array.isArray()` check always returned `false`, so detections never rendered.
+**Problem**: The backend TransformEngine writes virtual metrics as JSON strings (`"[{...}]"`, `"{...}"`), not JS objects. The frontend's `Array.isArray()` check always returned `false`, so detections never rendered. The same applied to `texts` and `count_by_class`: their chips never showed until every complex metric went through the same parsing.
 
-**Fix**: Check the type and `JSON.parse` before use:
+**Fix**: Check the type and `JSON.parse` before use (`parseJsonValue` in `ne101_camera`):
 
 ```javascript
-if (typeof vDet === 'string') { try { vDet = JSON.parse(vDet); } catch(e) { vDet = null; } }
+var vDet = parseJsonValue(getFirst(vals, [pfx + 'detections', 'values.' + pfx + 'detections']));
 ```
 
 **Lesson**: Backend metric values may not match frontend-expected types, especially for complex structures (arrays, objects). Always do type checks and fallback parsing.
